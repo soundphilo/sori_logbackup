@@ -950,6 +950,18 @@ function entriesFromScrape() {
 }
 
 // 읽어 온 대사 목록 → 화면에 쓸 로그로 변환 (코코포리아 수집 데이터가 있으면 이미지를 짝지어 줌)
+// [v4.25] 로그 파일의 화자와 백업기 데이터의 화자가 같은 캐릭터인지
+//   (예전 백업기는 이름 안의 하이픈에서 잘랐기 때문에 "인간-재창조-키트"가 "인간"으로 들어온 경우도 같은 캐릭터로 봄)
+function sameSpeaker(fileName, scrapedName) {
+    const norm = (t) => String(t || '').replace(/[\s ]+/g, '');
+    const a = norm(fileName), b = norm(scrapedName);
+    if (a === b) return true;
+    if (SYSTEM_NAMES.includes(fileName) && SYSTEM_NAMES.includes(scrapedName)) return true;
+    if (b && a.startsWith(b + '-')) return true;           // 예전 백업기가 하이픈에서 자른 이름
+    if (a && b.startsWith(a + '-')) return true;           // 이름 뒤에 시간이 붙어 들어온 경우
+    return false;
+}
+
 // [v4.18] 두 글자 묶음이 얼마나 겹치는지 (0~1). 글자가 조금 바뀐 대사도 비슷하다고 알아봄
 function textSimilarity(a, b) {
     if (!a || !b) return 0;
@@ -972,7 +984,7 @@ function pairByContext(gap, pool, matches, fileKeys) {
         let best = null, bestScore = 0, bestPos = -1;
         for (let p = from; p < pool.length; p++) {
             const item = pool[p];
-            if (item.used || item.name !== entry.name) continue;
+            if (item.used || !sameSpeaker(entry.name, item.name)) continue;
             let score = textSimilarity(fileKeys[i], item.key);
             if (sameCount && p === k) score += 0.3;  // 빈칸 크기가 같으면 같은 자리를 더 믿음
             if (score > bestScore) { best = item; bestScore = score; bestPos = p; }
@@ -1097,7 +1109,8 @@ function buildLogsFromEntries() {
                 const expected = last ? last.ord + (fileOrd[i] - last.fileOrd) : fileOrd[i] + (range ? range.head : 0);
                 let best = null;
                 candidates.forEach(log => {
-                    if (log.used || log.tabName !== entry.tabName) return;
+                    // [v4.25] 같은 캐릭터가 한 대사하고만 짝지음 ("…" 같은 대사를 다른 캐릭터와 짝짓지 않게)
+                    if (log.used || log.tabName !== entry.tabName || !sameSpeaker(entry.name, log.name)) return;
                     if (!best || Math.abs(log.ord - expected) < Math.abs(best.ord - expected)) best = log;
                 });
                 const isUniqueAnchor = fileKeys[i].length >= 6
@@ -1109,8 +1122,7 @@ function buildLogsFromEntries() {
                 }
             } else {
                 // 백업기 데이터에 이 탭이 없으면(탭 이름을 못 맞춘 경우) 예전처럼 이름이 같은 대사부터
-                matchedLog = candidates.find(log => !log.used && log.name === entry.name)
-                    || candidates.find(log => !log.used);
+                matchedLog = candidates.find(log => !log.used && sameSpeaker(entry.name, log.name)) || null;
             }
             if (matchedLog) matchedLog.used = true;
         }
@@ -1151,7 +1163,8 @@ function buildLogsFromEntries() {
     globParsedEntries.forEach((entry, i) => {
         const matchedLog = matches[i];
         const isSystem = entry.isSystem || SYSTEM_NAMES.includes(entry.name);
-        const finalName = (matchedLog && matchedLog.name) || entry.name;
+        // [v4.25] 화자 이름은 항상 로그 파일 것을 씀 (백업기 데이터는 인장·색을 붙이는 데만 씀)
+        const finalName = entry.name;
 
         tempLogs.push({
             id: `L${i}`, // [v4.13] 다시 불러와도 같은 번호 (바뀐 칸만 다시 그리기 위해)
