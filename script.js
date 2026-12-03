@@ -28,6 +28,7 @@ let globLastSelected = null;        // [v4.20] Shift+클릭 범위 선택의 시
 let globAddCounter = 0;             // [v4.20] 새로 추가한 대사 번호
 let globMoves = new Map();          // [v4.19] 옮긴 대사: 대사 id → 이 대사(id) 바로 앞으로 (옮긴 순서대로 적용)
 let globContextMatchCount = 0;      // [v4.18] 앞뒤 문맥으로 짝지은 줄 수
+let globUnmatchedReport = [];      // [v4.26] 탭별로 백업기 데이터에서 못 찾은 줄 수
 let globGuessedImgCount = 0;       // [v4.17] 짝을 못 찾아서 같은 캐릭터의 앞뒤 인장으로 채운 줄 수
 let globFilledCount = 0;           // [v4.15] 파일에서 잘려서 백업기 데이터로 채운 대사 수
 let globTabGrouped = new Map();     // [v4.16] 탭 이름 → true면 '따로 모아 보기', false면 '시간 순서'(다른 탭과 섞어서)
@@ -1059,20 +1060,26 @@ function buildLogsFromEntries() {
     scrapedByTab.forEach((list, tab) => {
         const keyCount = new Map();
         list.forEach(item => keyCount.set(item.key, (keyCount.get(item.key) || 0) + 1));
-        const isAnchor = (key) => key.length >= 6 && keyCount.get(key) === 1;
         const indexes = [];
         globParsedEntries.forEach((entry, i) => { if (entry.tabName === tab) indexes.push(i); });
         if (indexes.length === 0) return; // 파일에 없는 탭
+        // [v4.26] 기준 대사: 백업기 데이터에서도, 로그 파일에서도 이 탭에 딱 한 번만 나오는 긴 대사
+        //   (예전에는 백업기 쪽만 봐서, 백업기가 탭 앞부분을 놓쳤을 때 엉뚱한 자리를 기준으로 잡았음)
+        const fileKeyCount = new Map();
+        indexes.forEach(i => fileKeyCount.set(fileKeys[i], (fileKeyCount.get(fileKeys[i]) || 0) + 1));
+        const isAnchor = (key) => key.length >= 6 && keyCount.get(key) === 1 && fileKeyCount.get(key) === 1;
 
         const firstAnchor = indexes.find(i => isAnchor(fileKeys[i]));
         let lastAnchor = -1;
         for (let k = indexes.length - 1; k >= 0; k--) { if (isAnchor(fileKeys[indexes[k]])) { lastAnchor = indexes[k]; break; } }
-        if (firstAnchor === undefined) { tabRange.set(tab, { head: 0, tailStart: list.length }); return; }
+        if (firstAnchor === undefined) { tabRange.set(tab, { head: 0, tailStart: list.length, offset: 0 }); return; }
 
         const posOf = (i) => list.find(item => item.key === fileKeys[i]).ord;
-        const head = Math.max(0, posOf(firstAnchor) - fileOrd[firstAnchor]);
-        const tailStart = Math.min(list.length, posOf(lastAnchor) + (fileCountByTab.get(tab) - 1 - fileOrd[lastAnchor]) + 1);
-        tabRange.set(tab, { head, tailStart });
+        // offset: 파일의 n번째 대사가 백업기 데이터의 (n + offset)번째. 음수면 백업기가 이 탭 앞부분을 놓친 것
+        const offset = posOf(firstAnchor) - fileOrd[firstAnchor];
+        const head = Math.max(0, offset);
+        const tailStart = Math.max(head, Math.min(list.length, posOf(lastAnchor) + (fileCountByTab.get(tab) - 1 - fileOrd[lastAnchor]) + 1));
+        tabRange.set(tab, { head, tailStart, offset });
     });
 
     const narrationNames = getSelectedNarrations();
@@ -1106,7 +1113,7 @@ function buildLogsFromEntries() {
             if (scrapedByTab.has(entry.tabName)) {
                 const range = tabRange.get(entry.tabName);
                 const last = lastMatch.get(entry.tabName);
-                const expected = last ? last.ord + (fileOrd[i] - last.fileOrd) : fileOrd[i] + (range ? range.head : 0);
+                const expected = last ? last.ord + (fileOrd[i] - last.fileOrd) : fileOrd[i] + (range ? range.offset : 0);
                 let best = null;
                 candidates.forEach(log => {
                     // [v4.25] 같은 캐릭터가 한 대사하고만 짝지음 ("…" 같은 대사를 다른 캐릭터와 짝짓지 않게)
@@ -1157,6 +1164,31 @@ function buildLogsFromEntries() {
             });
             closeGap(Math.min(range.tailStart, list.length));
         });
+    }
+
+    // [v4.26] 탭별로 못 찾은 줄 세기 (그 탭 맨 앞쪽에 몰려 있으면, 백업기가 그 탭 처음까지 못 올라간 것)
+    globUnmatchedReport = [];
+    if (globScrapedLogs && !globEntriesFromScrape) {
+        const perTab = new Map();
+        globParsedEntries.forEach((entry, i) => {
+            if (entry.isSystem || SYSTEM_NAMES.includes(entry.name) || entry.name === '-') return;
+            if (!perTab.has(entry.tabName)) perTab.set(entry.tabName, { tab: entry.tabName, total: 0, missing: 0, leading: 0, seenMatch: false });
+            const r = perTab.get(entry.tabName);
+            r.total++;
+            if (matches[i]) { r.seenMatch = true; return; }
+            r.missing++;
+            if (!r.seenMatch) r.leading++;
+        });
+        // 탭 맨 앞에서부터 '못 찾은 줄 수'만큼 중에 80% 이상이 못 찾은 줄이면, 앞부분이 통째로 빠진 것으로 봄
+        perTab.forEach(r => { r.frontHeavy = false; });
+        globParsedEntries.forEach((entry, i) => {
+            const r = perTab.get(entry.tabName);
+            if (!r || entry.isSystem || SYSTEM_NAMES.includes(entry.name) || entry.name === '-') return;
+            r.seen = (r.seen || 0) + 1;
+            if (r.seen <= r.missing && !matches[i]) r.frontMissing = (r.frontMissing || 0) + 1;
+        });
+        perTab.forEach(r => { r.frontHeavy = r.missing >= 50 && (r.frontMissing || 0) >= r.missing * 0.8; });
+        globUnmatchedReport = [...perTab.values()].filter(r => r.missing > 0).sort((a, b) => b.missing - a.missing);
     }
 
     // 3) 화면에 쓸 로그 만들기
@@ -1289,6 +1321,16 @@ function getNoticeHtml(logs) {
     // [v4.17] 인장을 빌려 쓴 줄이 있으면 알려줌
     if (globGuessedImgCount > 0) {
         lines.push(`ℹ️ 백업기 데이터에서 짝을 못 찾은 <strong>${globGuessedImgCount}줄</strong>은 같은 캐릭터의 바로 앞(또는 뒤) 대사 인장을 썼어요. 표정이 다르면 이미지 위 🖼 버튼으로 바꿀 수 있어요.`);
+    }
+    // [v4.26] 어느 탭에서 얼마나 못 찾았는지, 원인 짐작까지
+    if (globUnmatchedReport.some(r => r.missing >= 20)) {
+        const parts = globUnmatchedReport.slice(0, 6).map(r => `${escapeHtml(r.tab)} ${r.missing}줄 / ${r.total}줄`);
+        lines.push(`🔎 탭별로 백업기 데이터에 없던 줄: ${parts.join(' · ')}`);
+        const headCut = globUnmatchedReport.filter(r => r.frontHeavy);
+        if (headCut.length) {
+            lines.push(`💡 <strong>${headCut.map(r => escapeHtml(r.tab)).join(', ')}</strong> 탭은 앞부분(옛날 대사)이 통째로 비어 있어요. 백업기가 그 탭의 처음까지 못 올라간 것 같아요. `
+                + `<strong>백업기 5.9</strong>로 다시 긁어 보세요. (코코포리아가 옛 대사를 불러오다 10초 넘게 멈출 때가 있는데, 예전 백업기는 그때를 맨 위로 착각했어요.)`);
+        }
     }
     const hasAnyImage = logs.some(log => !log.isNarration && !log.isSystem && getEffectiveImg(log));
     if (!hasAnyImage) {
